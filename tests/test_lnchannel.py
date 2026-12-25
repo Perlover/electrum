@@ -1494,6 +1494,34 @@ class TestHtlcSpendWitnessesSRK(TestHtlcSpendWitnesses):
     TEST_ANCHOR_CHANNELS = False
 
 
+class TestRemoteForceCloseWithLostState(ElectrumTestCase):
+
+    async def test_to_remote_is_swept_without_per_commitment_point(self):
+        """Alice has lost state, and bob force-closes before he sent channel_reestablish."""
+        lnwallets = {
+            "alice_lnwallet": self.create_mock_lnwallet(name="alice"),
+            "bob_lnwallet": self.create_mock_lnwallet(name="bob"),
+        }
+        random_seed = os.urandom(32)
+        alice_channel, bob_channel = create_test_channels(random_seed=random_seed, **lnwallets)
+        old_alice_channel, _ = create_test_channels(random_seed=random_seed, **lnwallets)  # identical
+        # old_alice_channel knows the per-commitment points for bob's ctns 0 and 1. go beyond that.
+        for i in range(2):
+            htlc = alice_channel.add_htlc(UpdateAddHtlc(
+                payment_hash=sha256(os.urandom(32)), amount_msat=one_mbtc_in_msat, cltv_abs=500))
+            bob_channel.receive_htlc(htlc)
+            force_state_transition(alice_channel, bob_channel)
+        self.assertEqual(2, bob_channel.get_latest_ctn(LOCAL))
+        bob_ctx = tx_from_any(bob_channel.force_close_tx().serialize())
+
+        # alice's output in bob's ctx only depends on her payment_basepoint
+        to_remote_address = lnutil.make_commitment_output_to_remote_address(
+            old_alice_channel.config[LOCAL].payment_basepoint.pubkey, has_anchors=True)
+        (output_idx,) = bob_ctx.get_output_idxs_from_address(to_remote_address)
+        _is_local_ctx, sweep_info_dict = old_alice_channel.get_ctx_sweep_info(bob_ctx)
+        self.assertIn(f"{bob_ctx.txid()}:{output_idx}", sweep_info_dict)
+
+
 def force_state_transition(chanA: Channel, chanB: Channel) -> None:
     # note: chanA signs first, chanB signs second, argument order matters.
     #       All new updates originating from *A* will be irrevocably committed to in both ctxs after we return.

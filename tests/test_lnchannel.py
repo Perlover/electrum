@@ -24,6 +24,7 @@
 
 import unittest
 from unittest import mock
+import json
 import os
 import logging
 import dataclasses
@@ -46,8 +47,9 @@ from electrum.lnworker import PaymentInfo
 from electrum.invoices import PR_PAID, PR_UNPAID, PR_INFLIGHT, LN_EXPIRY_NEVER
 from electrum.util import TxMinedInfo
 from electrum.address_synchronizer import TX_HEIGHT_LOCAL
-from electrum.lnsweep import SweepInfo
+from electrum.lnsweep import SweepInfo, sweep_their_ctx
 from electrum.transaction import PartialTransaction, PartialTxOutput, Transaction, TxInput, tx_from_any
+from electrum.wallet_db import WalletDB
 
 from . import ElectrumTestCase
 from .lnhelpers import create_test_channels
@@ -1492,6 +1494,52 @@ class TestHtlcSpendWitnesses(ElectrumTestCase):
 class TestHtlcSpendWitnessesSRK(TestHtlcSpendWitnesses):
     assert TestHtlcSpendWitnesses.TEST_ANCHOR_CHANNELS is True
     TEST_ANCHOR_CHANNELS = False
+
+
+class TestDataLossProtect(ElectrumTestCase):
+    """Alice has lost state, and bob, who is ahead of her, force-closes."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.alice_lnwallet, self.bob_lnwallet = self.create_mock_lnwallet(name="alice"), self.create_mock_lnwallet(name="bob")
+        random_seed = os.urandom(32)
+        lnwallets = {"alice_lnwallet": self.alice_lnwallet, "bob_lnwallet": self.bob_lnwallet}
+        alice_channel, bob_channel = create_test_channels(random_seed=random_seed, **lnwallets)
+        old_alice_channel, _ = create_test_channels(random_seed=random_seed, **lnwallets)  # identical
+        # alice only has the old state in her wallet file
+        self.old_alice_channel = self.alice_lnwallet.add_new_channel(old_alice_channel)
+        # alice knows the per-commitment points for bob's ctns 0 and 1. go beyond that.
+        for i in range(2):
+            htlc = alice_channel.add_htlc(UpdateAddHtlc(
+                payment_hash=sha256(os.urandom(32)), amount_msat=one_mbtc_in_msat, cltv_abs=500))
+            bob_channel.receive_htlc(htlc)
+            force_state_transition(alice_channel, bob_channel)
+        self.bob_ctn = bob_channel.get_latest_ctn(LOCAL)
+        self.bob_pcp = bob_channel.keys.per_commitment_point(2)
+        self.bob_ctx = tx_from_any(bob_channel.force_close_tx().serialize())
+
+    def _get_sweep_names(self, chan: Channel) -> set[str]:
+        return {sweep_info.name for sweep_info in (sweep_their_ctx(chan=chan, ctx=self.bob_ctx) or {}).values()}
+
+    async def test_remote_pcp_survives_reload_of_wallet_file(self):
+        self.assertEqual(2, self.bob_ctn)
+        chan = self.old_alice_channel
+        chan.set_onion_key(7, b"\x07" * 32)
+        # on channel_reestablish, bob proves he is ahead, and alice stores his per-commitment point
+        chan.set_data_loss_protect_remote_pcp(2, self.bob_pcp)
+        self.assertEqual({"remote_anchor", "their_ctx_to_remote"}, self._get_sweep_names(chan))
+
+        # restart
+        wallet_str = self.alice_lnwallet.db.dump()
+        chan_id = chan.channel_id.hex()
+        self.assertEqual(  # in the file, keys are strings
+            {"2": self.bob_pcp.hex()},
+            json.loads(wallet_str)["channels"][chan_id]["data_loss_protect_remote_pcp"])
+        db = WalletDB(wallet_str, storage=None, upgrade=False)
+        chan = Channel(db.get_dict("channels")[chan_id], lnworker=self.alice_lnwallet)
+        self.assertEqual({7: b"\x07" * 32}, chan.onion_keys)
+        self.assertEqual(self.bob_pcp, chan.get_data_loss_protect_remote_pcp(2))
+        self.assertEqual({"remote_anchor", "their_ctx_to_remote"}, self._get_sweep_names(chan))
 
 
 def force_state_transition(chanA: Channel, chanB: Channel) -> None:

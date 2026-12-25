@@ -17,7 +17,7 @@ from electrum.channel_db import UpdateStatus
 from electrum.lnutil import (
     RECEIVED, SENT, MIN_FINAL_CLTV_DELTA_ACCEPTED, serialize_htlc_key, LnFeatures, HTLCOwner, PaymentFailure,
     LOCAL, REMOTE, ImportedChannelBackupStorage, make_commitment_output_to_anchor_address, UpdateAddHtlc,
-    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE,
+    NBLOCK_CLTV_DELTA_TOO_FAR_INTO_FUTURE, make_commitment_output_to_remote_address,
 )
 from electrum.logging import console_stderr_handler
 from electrum.lnmsg import decode_msg
@@ -36,7 +36,7 @@ from electrum.simple_config import SimpleConfig
 from electrum.transaction import Transaction, TxOutpoint, BCDataStream
 from electrum.util import bfh, UserFacingException
 from electrum.storage import WalletStorage
-from electrum.wallet import Abstract_Wallet
+from electrum.wallet import Abstract_Wallet, Wallet
 from electrum.wallet_db import WalletDB
 
 from . import ElectrumTestCase, lnhelpers
@@ -761,6 +761,7 @@ class TestLNWallet(ElectrumTestCase):
 class TestChannelBackup(ToyServerTestCase):
     """Alice and Bob are two LNWallets sharing a ToyServer and talking to each other over a real BOLT-08 transport."""
     FUNDING_SAT = 5_000_000
+    DEEPLY_MINED = 21  # num confirmations, see adb.is_deeply_mined
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -1120,3 +1121,97 @@ class TestChannelBackup(ToyServerTestCase):
         lnwatcher.callbacks.clear()
         alice.lnworker.subscribe_to_channels()
         self.assertEqual({chan.funding_outpoint.to_str(), cb.funding_outpoint.to_str()}, set(lnwatcher.callbacks))
+
+    async def wait_for_ctn(self, chan: Channel, ctn: int) -> None:
+        """Wait until the ctxs of both alice and bob are at ctn, and the previous ones are revoked."""
+        chan_bob = self.bob.lnworker.get_channel_by_id(chan.channel_id)
+        await self.wait_until(lambda: all(
+            c.get_latest_ctn(owner) == c.get_oldest_unrevoked_ctn(owner) == ctn
+            for c in (chan, chan_bob) for owner in (LOCAL, REMOTE)))
+
+    async def _test_remote_fclose_with_old_wallet_file(
+        self,
+        alice: Abstract_Wallet,
+        chan: Channel, *,
+        wallet_file: str,
+        missing_ctn: int,
+    ) -> None:
+        """While alice is offline, bob force-closes with his ctx number missing_ctn. Alice then opens an old copy of her
+        wallet file, in which chan misses bob's per-commitment point for that ctx. Still, she sweeps to_remote."""
+        await self.wait_for_ctn(chan, missing_ctn)
+        onchain_balance_before = sum(alice.get_balance())
+        alice_balance_sat = chan.balance(LOCAL) // 1000
+        await self.stop_wallet(alice)
+        ctx_txid = await self.bob.lnworker.force_close_channel(chan.channel_id)
+        await self.mine_blocks(self.DEEPLY_MINED)
+        ctx = Transaction(self.server.txs[ctx_txid])
+
+        db = WalletDB(wallet_file, storage=None, upgrade=False)
+        with mock.patch.object(Abstract_Wallet, 'basename', lambda w: self.alice_instance.name):
+            alice = Wallet(db, config=self.alice_instance.config)
+            alice.start_network(self.alice_instance.network)
+        alice.basename = lambda: self.alice_instance.name
+        alice.txbatcher.SLEEP_INTERVAL *= self.TIME_STEP
+        self.alice_instance.wallets.append(alice)
+        await self.sync()
+
+        chan = alice.lnworker.get_channel_by_id(chan.channel_id)
+        to_remote_address = make_commitment_output_to_remote_address(
+            chan.config[LOCAL].payment_basepoint.pubkey, has_anchors=True)
+        to_remote_idx = ctx.get_output_idxs_from_address(to_remote_address).pop()
+        sweep_tx = await self.spender_of_within(TxOutpoint.from_str(f"{ctx_txid}:{to_remote_idx}"))
+        self.assertIsNotNone(sweep_tx)
+        # we need to keep watching until the sweep is deeply mined as well
+        self.assertEqual(ChannelState.CLOSED, chan.get_state())
+        await self.assert_balance_recovered(
+            alice, chan, balance_before=onchain_balance_before, chan_balance_sat=alice_balance_sat)
+        self.assertEqual(ChannelState.CLOSED, chan.get_state())
+        await self.mine_blocks(self.DEEPLY_MINED)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.REDEEMED)
+
+    async def test_remote_fclose_with_old_wallet_file(self):
+        """The wallet file has bob's per-commitment points for his ctn at the time and for the next one,
+        and he is beyond that."""
+        alice = self.create_deterministic_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+        peer = alice.lnworker.lnpeermgr.get_peer_by_pubkey(chan.node_id)
+        peer.maybe_update_fee(chan)  # bumps ctn if it is still 0
+        await self.wait_for_ctn(chan, 1)
+        wallet_file = alice.db.dump()
+        for ctn, feerate in ((2, 5_000), (3, 10_000)):
+            with mock.patch.object(alice.lnworker, 'current_target_feerate_per_kw', return_value=feerate):
+                peer.maybe_update_fee(chan)
+            await self.wait_for_ctn(chan, ctn)
+        await self._test_remote_fclose_with_old_wallet_file(alice, chan, wallet_file=wallet_file, missing_ctn=3)
+
+    async def test_remote_fclose_with_wallet_file_from_before_channel_ready(self):
+        """We only get bob's per-commitment point for ctn 1 with his channel_ready."""
+        alice = self.create_deterministic_wallet(self.alice_instance)
+        await self.pay_to_address(alice.get_receiving_address(), 1 * COIN)
+        await self.mine_blocks(1)
+        peer = await alice.lnworker.lnpeermgr.add_peer(
+            f"{self.bob.lnworker.node_keypair.pubkey.hex()}@{self.bob_instance.config.LIGHTNING_LISTEN}")
+        chan, _funding_tx = await alice.lnworker.open_channel_with_peer(peer, self.FUNDING_SAT, password=None)
+        self.assertIsNone(chan.config[REMOTE].next_per_commitment_point)
+        wallet_file = alice.db.dump()
+        await self.mine_blocks(chan.funding_txn_minimum_depth() + 1)
+        await self.wait_until(lambda: chan.is_open())
+        peer.maybe_update_fee(chan)  # bumps ctn if it is still 0
+        await self._test_remote_fclose_with_old_wallet_file(alice, chan, wallet_file=wallet_file, missing_ctn=1)
+
+    async def test_coop_close(self):
+        """There is nothing to sweep, and we can stop watching once the closing tx is deeply mined."""
+        alice = self.create_deterministic_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+        alice.lnworker.lnpeermgr.get_peer_by_pubkey(chan.node_id).maybe_update_fee(chan)  # bumps ctn if it is still 0
+        await self.wait_for_ctn(chan, 1)
+        onchain_balance_before = sum(alice.get_balance())
+        alice_balance_sat = chan.balance(LOCAL) // 1000
+        closing_txid = await alice.lnworker.close_channel(chan.channel_id)
+        closing_tx = await self.wait_for_spender_of(TxOutpoint.from_str(chan.funding_outpoint.to_str()))
+        self.assertEqual(closing_txid, closing_tx.txid())
+        self.assertEqual((False, {}), chan.get_ctx_sweep_info(closing_tx))
+        await self.assert_balance_recovered(
+            alice, chan, balance_before=onchain_balance_before, chan_balance_sat=alice_balance_sat)
+        await self.mine_blocks(self.DEEPLY_MINED)
+        await self.wait_until(lambda: chan.get_state() == ChannelState.REDEEMED)

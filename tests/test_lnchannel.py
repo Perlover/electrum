@@ -1495,31 +1495,97 @@ class TestHtlcSpendWitnessesSRK(TestHtlcSpendWitnesses):
 
 
 class TestRemoteForceCloseWithLostState(ElectrumTestCase):
+    """Bob force-closes with a ctx that has two htlcs. There are two versions of alice's channel:
+    alice_channel is up to date, old_alice_channel is from before the htlcs.
+    """
+    SWEEP_NAMES_IF_UP_TO_DATE = {
+        'their ctx': ['remote_anchor', 'their_ctx_htlc_2', 'their_ctx_htlc_3', 'their_ctx_to_remote'],
+        'their next ctx': [
+            'remote_anchor', 'their_ctx_htlc_2', 'their_ctx_htlc_3', 'their_ctx_htlc_4', 'their_ctx_to_remote'],
+        'their revoked ctx': [
+            'remote_anchor', 'their_ctx_htlc_2_for_revoked_ctx', 'their_ctx_htlc_3_for_revoked_ctx',
+            'their_ctx_to_remote', 'to_local_for_revoked_ctx'],
+        'our ctx': ['local_anchor', 'offered-htlc', 'offered-htlc', 'our_ctx_to_local'],
+    }
 
-    async def test_to_remote_is_swept_without_per_commitment_point(self):
-        """Alice has lost state, and bob force-closes before he sent channel_reestablish."""
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
         lnwallets = {
             "alice_lnwallet": self.create_mock_lnwallet(name="alice"),
             "bob_lnwallet": self.create_mock_lnwallet(name="bob"),
         }
         random_seed = os.urandom(32)
-        alice_channel, bob_channel = create_test_channels(random_seed=random_seed, **lnwallets)
-        old_alice_channel, _ = create_test_channels(random_seed=random_seed, **lnwallets)  # identical
+        self.alice_channel, self.bob_channel = create_test_channels(random_seed=random_seed, **lnwallets)
+        self.old_alice_channel, _ = create_test_channels(random_seed=random_seed, **lnwallets)  # identical
         # old_alice_channel knows the per-commitment points for bob's ctns 0 and 1. go beyond that.
         for i in range(2):
-            htlc = alice_channel.add_htlc(UpdateAddHtlc(
-                payment_hash=sha256(os.urandom(32)), amount_msat=one_mbtc_in_msat, cltv_abs=500))
-            bob_channel.receive_htlc(htlc)
-            force_state_transition(alice_channel, bob_channel)
-        self.assertEqual(2, bob_channel.get_latest_ctn(LOCAL))
-        bob_ctx = tx_from_any(bob_channel.force_close_tx().serialize())
+            self._add_htlc()
+            force_state_transition(self.alice_channel, self.bob_channel)
+        self.assertEqual(2, self.bob_channel.get_latest_ctn(LOCAL))
+        self.bob_ctx = self._get_ctx(self.bob_channel)
 
+    def _add_htlc(self) -> None:
+        htlc = self.alice_channel.add_htlc(UpdateAddHtlc(
+            payment_hash=sha256(os.urandom(32)), amount_msat=one_mbtc_in_msat, cltv_abs=500))
+        self.bob_channel.receive_htlc(htlc)
+
+    @staticmethod
+    def _get_ctx(chan: Channel) -> Transaction:
+        return tx_from_any(chan.force_close_tx().serialize())
+
+    @staticmethod
+    def _get_sweep_names(chan: Channel, ctx: Transaction) -> list[str]:
+        _is_local_ctx, sweep_info_dict = chan.get_ctx_sweep_info(ctx)
+        return sorted(sweep_info.name for sweep_info in sweep_info_dict.values())
+
+    async def test_to_remote_is_swept_without_per_commitment_point(self):
+        """Alice has lost state, and bob force-closes before he sent channel_reestablish."""
         # alice's output in bob's ctx only depends on her payment_basepoint
         to_remote_address = lnutil.make_commitment_output_to_remote_address(
-            old_alice_channel.config[LOCAL].payment_basepoint.pubkey, has_anchors=True)
-        (output_idx,) = bob_ctx.get_output_idxs_from_address(to_remote_address)
-        _is_local_ctx, sweep_info_dict = old_alice_channel.get_ctx_sweep_info(bob_ctx)
-        self.assertIn(f"{bob_ctx.txid()}:{output_idx}", sweep_info_dict)
+            self.old_alice_channel.config[LOCAL].payment_basepoint.pubkey, has_anchors=True)
+        (output_idx,) = self.bob_ctx.get_output_idxs_from_address(to_remote_address)
+        is_local_ctx, sweep_info_dict = self.old_alice_channel.get_ctx_sweep_info(self.bob_ctx)
+        self.assertIn(f"{self.bob_ctx.txid()}:{output_idx}", sweep_info_dict)
+        self.assertFalse(is_local_ctx)
+        # the htlcs are missing. what is there is the same as if alice knew the per-commitment point
+        self.assertEqual(
+            ['remote_anchor', 'their_ctx_to_remote'],
+            self._get_sweep_names(self.old_alice_channel, self.bob_ctx))
+        _is_local_ctx, expected = self.alice_channel.get_ctx_sweep_info(self.bob_ctx)
+        for prevout, sweep_info in sweep_info_dict.items():
+            self.assertEqual(expected[prevout]._replace(txin=None), sweep_info._replace(txin=None))
+
+    async def test_all_outputs_are_swept_with_per_commitment_point(self):
+        """Alice is up to date. Bob force-closes with one of his ctxs, or alice does with hers."""
+        sweep_names = {'their ctx': self._get_sweep_names(self.alice_channel, self.bob_ctx)}
+        # bob has a new ctx, but did not revoke the previous one yet
+        self._add_htlc()
+        self.bob_channel.receive_new_commitment(*self.alice_channel.sign_next_commitment())
+        sweep_names['their next ctx'] = self._get_sweep_names(self.alice_channel, self._get_ctx(self.bob_channel))
+        self.alice_channel.receive_revocation(self.bob_channel.revoke_current_commitment())
+        sweep_names['their revoked ctx'] = self._get_sweep_names(self.alice_channel, self.bob_ctx)
+        sweep_names['our ctx'] = self._get_sweep_names(self.alice_channel, self._get_ctx(self.alice_channel))
+        self.assertEqual(self.SWEEP_NAMES_IF_UP_TO_DATE, sweep_names)
+
+
+class TestRemoteForceCloseWithLostStateNoAnchors(TestRemoteForceCloseWithLostState):
+    assert TestRemoteForceCloseWithLostState.TEST_ANCHOR_CHANNELS is True
+    TEST_ANCHOR_CHANNELS = False
+    SWEEP_NAMES_IF_UP_TO_DATE = {
+        'their ctx': ['their_ctx_htlc_0', 'their_ctx_htlc_1'],
+        'their next ctx': ['their_ctx_htlc_0', 'their_ctx_htlc_1', 'their_ctx_htlc_2'],
+        'their revoked ctx': [
+            'their_ctx_htlc_0_for_revoked_ctx', 'their_ctx_htlc_1_for_revoked_ctx', 'to_local_for_revoked_ctx'],
+        'our ctx': ['offered-htlc', 'offered-htlc', 'our_ctx_to_local'],
+    }
+
+    async def test_to_remote_is_swept_without_per_commitment_point(self):
+        """There is nothing to sweep: to_remote is an address of the wallet."""
+        to_remote_address = lnutil.make_commitment_output_to_remote_address(
+            self.old_alice_channel.config[LOCAL].payment_basepoint.pubkey, has_anchors=False)
+        self.assertEqual(1, len(self.bob_ctx.get_output_idxs_from_address(to_remote_address)))
+        self.assertTrue(self.old_alice_channel.lnworker.wallet.is_mine(to_remote_address))
+        self.assertEqual((False, {}), self.old_alice_channel.get_ctx_sweep_info(self.bob_ctx))
 
 
 def force_state_transition(chanA: Channel, chanB: Channel) -> None:

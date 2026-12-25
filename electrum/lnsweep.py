@@ -419,7 +419,8 @@ def extract_ctx_secrets(chan: 'Channel', ctx: Transaction):
     if ctn == oldest_unrevoked_remote_ctn:
         their_pcp = their_conf.current_per_commitment_point
         is_revocation = False
-    elif ctn == oldest_unrevoked_remote_ctn + 1:
+    elif ctn == oldest_unrevoked_remote_ctn + 1 and their_conf.next_per_commitment_point:
+        # note: we only have their next point once we received channel_ready
         their_pcp = their_conf.next_per_commitment_point
         is_revocation = False
     elif ctn < oldest_unrevoked_remote_ctn:  # breach
@@ -554,6 +555,52 @@ def sweep_their_ctx_to_remote_backup(
     return txs
 
 
+def sweep_their_ctx_without_pcp(
+        *, chan: 'Channel',
+        ctx: Transaction,
+) -> Optional[Dict[str, SweepInfo]]:
+    """Handle the case when the remote force-closes with their ctx, but we do not know their
+    per-commitment point for it: we have lost state, and did not get the point in channel_reestablish.
+
+    The scripts of to_remote and of our anchor do not depend on the point, so we can sweep these.
+    The scripts of the other outputs do, so we cannot sweep HTLCs.
+    """
+    if not chan.has_anchors():
+        return None  # to_remote is a wallet address, sweeping not needed
+    to_remote_address = make_commitment_output_to_remote_address(
+        chan.config[LOCAL].payment_basepoint.pubkey, has_anchors=True)
+    output_idxs = ctx.get_output_idxs_from_address(to_remote_address)
+    if not output_idxs:
+        return None  # either not their ctx (e.g. coop close), or our balance is below their dust limit
+    chan.logger.debug(f'(lnsweep) found their ctx, but we do not know their pcp: {to_remote_address}')
+
+    txs = {}  # type: Dict[str, SweepInfo]
+    # remote anchor
+    if txin := sweep_ctx_anchor(ctx=ctx, multisig_key=chan.keys.multisig_key):
+        txs[txin.prevout.to_str()] = SweepInfo(
+            name='remote_anchor',
+            our_cltv_abs=None,
+            txin=txin,
+            txout=None,
+            can_be_contested=False,
+            dust_override=True,
+        )
+    # to_remote
+    if txin := sweep_their_ctx_to_remote(
+            ctx=ctx,
+            output_idx=output_idxs.pop(),
+            our_payment_privkey=ecc.ECPrivkey(chan.get_payment_basepoint_privkey()),
+            has_anchors=True,
+    ):
+        txs[txin.prevout.to_str()] = SweepInfo(
+            name='their_ctx_to_remote',
+            our_cltv_abs=None,
+            txin=txin,
+            txout=None,
+            can_be_contested=False,
+            dust_override=False,
+        )
+    return txs
 
 
 def sweep_their_ctx(
@@ -576,7 +623,7 @@ def sweep_their_ctx(
     our_conf, their_conf = get_ordered_channel_configs(chan=chan, for_us=True)
     x = extract_ctx_secrets(chan, ctx)
     if not x:
-        return
+        return sweep_their_ctx_without_pcp(chan=chan, ctx=ctx)
     ctn, their_pcp, is_revocation, per_commitment_secret = x
     # to_local
     our_revocation_pubkey = derive_blinded_pubkey(our_conf.revocation_basepoint.pubkey, their_pcp)

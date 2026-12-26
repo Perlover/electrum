@@ -1494,6 +1494,109 @@ class TestHtlcSpendWitnessesSRK(TestHtlcSpendWitnesses):
     TEST_ANCHOR_CHANNELS = False
 
 
+class TestLocalForceCloseWithOldWalletFile(ElectrumTestCase):
+    """Alice force-closes with her latest ctx (alice_channel), but the wallet file is older (old_alice_channel).
+    It has the two pending htlcs of that ctx, but not two htlc signatures from bob.
+    """
+    TO_LOCAL = ['local_anchor', 'our_ctx_to_local']
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.alice_lnwallet = self.create_mock_lnwallet(name="alice")
+        kwargs = {
+            "alice_lnwallet": self.alice_lnwallet,
+            "bob_lnwallet": self.create_mock_lnwallet(name="bob"),
+            "random_seed": os.urandom(32),
+        }
+        self.alice_channel, self.bob_channel = create_test_channels(**kwargs)
+        self.old_alice_channel, self.old_bob_channel = create_test_channels(**kwargs)  # identical
+        self.both = [(self.alice_channel, self.bob_channel), (self.old_alice_channel, self.old_bob_channel)]
+        self.alice_lnwallet._add_channel(self.old_alice_channel)
+        # alice has the preimage of the htlc that bob offers
+        self.preimage_ba = os.urandom(32)
+        self.alice_lnwallet.save_preimage(sha256(self.preimage_ba), self.preimage_ba)
+        self.htlc_ba = UpdateAddHtlc(payment_hash=sha256(self.preimage_ba), amount_msat=one_mbtc_in_msat, cltv_abs=600)
+        self.htlc_ab = UpdateAddHtlc(payment_hash=sha256(os.urandom(32)), amount_msat=2 * one_mbtc_in_msat, cltv_abs=500)
+
+    @staticmethod
+    def _get_ctx(chan: Channel) -> Transaction:
+        return tx_from_any(chan.force_close_tx().serialize())
+
+    async def _sweep_with_old_wallet_file(self, ctx: Transaction, *, is_complete_mpp: bool = True) -> list[str]:
+        """Runs lnwatcher once. Returns the names of the inputs it wants to sweep."""
+        wallet = self.alice_lnwallet.wallet
+        wallet.adb.db.add_transaction(ctx.txid(), ctx)
+        with (mock.patch.object(wallet.txbatcher, 'add_sweep_input') as add_sweep_input,
+              mock.patch.object(self.alice_lnwallet, 'is_complete_mpp', return_value=is_complete_mpp)):
+            await self.alice_lnwallet.lnwatcher.sweep_commitment_transaction(
+                self.old_alice_channel.funding_outpoint.to_str(), ctx)
+        return sorted(call.args[1].name for call in add_sweep_input.call_args_list)
+
+    def _add_htlc_ab(self) -> None:
+        for alice_channel, bob_channel in self.both:
+            bob_channel.receive_htlc(alice_channel.add_htlc(self.htlc_ab))
+            bob_channel.receive_new_commitment(*alice_channel.sign_next_commitment())
+            alice_channel.receive_revocation(bob_channel.revoke_current_commitment())
+            # next, bob will send his signatures for alice's ctx that has the htlc
+
+    def _add_htlc_ba(self) -> None:
+        for alice_channel, bob_channel in self.both:
+            alice_channel.receive_htlc(bob_channel.add_htlc(self.htlc_ba))
+
+    async def test_no_htlc_sigs(self):
+        self._add_htlc_ba()
+        self._add_htlc_ab()
+        force_state_transition(self.bob_channel, self.alice_channel)
+        self.assertEqual(self.TO_LOCAL, await self._sweep_with_old_wallet_file(self._get_ctx(self.alice_channel)))
+        self.assertFalse(self.alice_lnwallet.is_preimage_public(sha256(self.preimage_ba)))
+
+    async def test_one_htlc_sig(self):
+        """The wallet file has a signature for htlc_ba, from an older ctx, but none for htlc_ab."""
+        self._add_htlc_ba()
+        for alice_channel, bob_channel in self.both:
+            force_state_transition(bob_channel, alice_channel)
+        self._add_htlc_ab()
+        force_state_transition(self.bob_channel, self.alice_channel)
+        self.assertEqual(64, len(self.old_alice_channel.config[LOCAL].current_htlc_signatures))
+        self.assertEqual(self.TO_LOCAL, await self._sweep_with_old_wallet_file(self._get_ctx(self.alice_channel)))
+        self.assertFalse(self.alice_lnwallet.is_preimage_public(sha256(self.preimage_ba)))
+
+    async def test_missing_htlc_sig_is_not_needed(self):
+        """The wallet file has no signature for htlc_ba, but alice must not claim that htlc anyway (incomplete mpp).
+        If there is a second-stage tx for htlc_ab, from before the wallet file was restored, she sweeps its output."""
+        self.htlc_ab = dataclasses.replace(self.htlc_ab, amount_msat=one_mbtc_in_msat // 2)  # the first one in the ctx
+        self._add_htlc_ab()
+        for alice_channel, bob_channel in self.both:
+            force_state_transition(bob_channel, alice_channel)
+        self._add_htlc_ba()
+        force_state_transition(self.bob_channel, self.alice_channel)
+        self.assertEqual(64, len(self.old_alice_channel.config[LOCAL].current_htlc_signatures))
+        ctx = self._get_ctx(self.alice_channel)
+        # note: this offered-htlc is invalid, as the signature is for an older ctx. but it makes lnwatcher look for a spender
+        self.assertEqual(
+            sorted(self.TO_LOCAL + ['offered-htlc']), await self._sweep_with_old_wallet_file(ctx, is_complete_mpp=False))
+        _is_local_ctx, sweep_info_dict = self.alice_channel.get_ctx_sweep_info(ctx)
+        (sweep_info,) = [x for x in sweep_info_dict.values() if x.name == 'offered-htlc']
+        htlc_tx = PartialTransaction.from_io([sweep_info.txin], [sweep_info.txout], locktime=sweep_info.our_cltv_abs, version=2)
+        self.assertIn(f"{htlc_tx.txid()}:0", self.old_alice_channel.maybe_sweep_htlcs(ctx, htlc_tx))
+
+    async def test_latest_ctx_in_wallet_file(self):
+        self._add_htlc_ba()
+        self._add_htlc_ab()
+        # bob signs, but alice has not revoked her previous ctx yet
+        self.old_alice_channel.receive_new_commitment(*self.old_bob_channel.sign_next_commitment())
+        self.assertEqual(
+            sorted(self.TO_LOCAL + ['offered-htlc', 'received-htlc']),
+            await self._sweep_with_old_wallet_file(self._get_ctx(self.old_alice_channel)))
+        self.assertTrue(self.alice_lnwallet.is_preimage_public(sha256(self.preimage_ba)))
+
+
+class TestLocalForceCloseWithOldWalletFileNoAnchors(TestLocalForceCloseWithOldWalletFile):
+    assert TestLocalForceCloseWithOldWalletFile.TEST_ANCHOR_CHANNELS is True
+    TEST_ANCHOR_CHANNELS = False
+    TO_LOCAL = ['our_ctx_to_local']
+
+
 def force_state_transition(chanA: Channel, chanB: Channel) -> None:
     # note: chanA signs first, chanB signs second, argument order matters.
     #       All new updates originating from *A* will be irrevocably committed to in both ctxs after we return.

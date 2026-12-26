@@ -36,7 +36,7 @@ from electrum.simple_config import SimpleConfig
 from electrum.transaction import Transaction, TxOutpoint, BCDataStream
 from electrum.util import bfh, UserFacingException
 from electrum.storage import WalletStorage
-from electrum.wallet import Abstract_Wallet
+from electrum.wallet import Abstract_Wallet, Wallet
 from electrum.wallet_db import WalletDB
 
 from . import ElectrumTestCase, lnhelpers
@@ -1026,6 +1026,56 @@ class TestChannelBackup(ToyServerTestCase):
             create_alice_cb=self.create_non_deterministic_xprv_wallet,
             anchors=False,
         )
+
+    async def test_local_fclose_with_old_wallet_file(self):
+        """Alice has a copy of her wallet file from when she was paying bob: it has the htlc, but not yet bob's signatures
+        for her ctx that includes it. She force-closes with that ctx, and loses her wallet db.
+        She opens the copy, and sweeps her to_local output once the CSV delay expired."""
+        csv_delay = 5  # demanded of alice by bob, hence set on bob's config
+        self.bob_instance.config.LIGHTNING_TO_SELF_DELAY_CSV = csv_delay
+        alice = self.create_deterministic_wallet(self.alice_instance)
+        chan = await self.fund_and_open_channel(alice, anchors=True)
+        onchain_balance_before = sum(alice.get_balance())
+        alice_balance_sat = chan.balance(LOCAL) // 1000
+
+        # alice pays bob, who does not settle the htlc
+        _decoded_invoice, invoice = lnhelpers.prepare_invoice(self.bob.lnworker)
+        self.bob.lnworker.dont_settle_htlcs[invoice.rhash] = None
+        wallet_files = []
+        receive_new_commitment = chan.receive_new_commitment
+        def copy_wallet_file_first(*args) -> None:
+            wallet_files.append(alice.db.dump())
+            receive_new_commitment(*args)
+        with mock.patch.object(chan, 'receive_new_commitment', copy_wallet_file_first):
+            payment = asyncio.create_task(alice.lnworker.pay_invoice(invoice))
+            await self.wait_until(lambda: chan.included_htlcs(LOCAL, SENT) and not chan.hm.is_revack_pending(REMOTE))
+        payment.cancel()
+
+        # alice force-closes, and loses her wallet db before she can sweep anything
+        ctx_txid = await alice.lnworker.force_close_channel(chan.channel_id)
+        await self.stop_wallet(alice)
+        await self.mine_blocks(1)
+        ctx = await self.wait_for_spender_of(TxOutpoint.from_str(chan.funding_outpoint.to_str()))
+        self.assertEqual(ctx_txid, ctx.txid())
+
+        # alice opens the copy of the wallet file
+        with mock.patch.object(Abstract_Wallet, 'basename', lambda w: self.alice_instance.name):
+            alice = Wallet(WalletDB(wallet_files[-1], storage=None, upgrade=False), config=self.alice_instance.config)
+            alice.start_network(self.alice_instance.network)
+        alice.basename = lambda: self.alice_instance.name
+        alice.txbatcher.SLEEP_INTERVAL *= self.TIME_STEP
+        self.alice_instance.wallets.append(alice)
+        await self.sync()
+        old_chan = alice.lnworker.get_channel_by_id(chan.channel_id)
+        self.assertEqual(chan.get_latest_ctn(LOCAL) - 1, old_chan.get_latest_ctn(LOCAL))
+
+        await self.mine_blocks(csv_delay)
+        to_local_idx = max(range(len(ctx.outputs())), key=lambda i: ctx.outputs()[i].value)
+        self.assertIsNotNone(await self.spender_of_within(TxOutpoint.from_str(f"{ctx_txid}:{to_local_idx}")))
+        await self.assert_balance_recovered(
+            alice, old_chan, balance_before=onchain_balance_before, chan_balance_sat=alice_balance_sat)
+        await self.mine_blocks(20)  # until the sweep is deeply mined
+        await self.wait_until(lambda: old_chan.get_state() == ChannelState.REDEEMED)
 
     async def _test_request_fclose_from_onchain_chan_backup(self, *, anchors: bool) -> None:
         """Alice has a deterministic LNWallet, and her funding txs contain an OP_RETURN onchain backup.

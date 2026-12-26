@@ -343,6 +343,17 @@ def sweep_our_ctx(
         pcp=our_pcp,
         subject=LOCAL,
         ctn=ctn)
+    num_htlc_sigs = len(chan.config[LOCAL].current_htlc_signatures) // 64
+    for (direction, htlc), (_ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
+        # check this for all HTLCs first, before we reveal any preimage
+        if htlc_relative_idx < num_htlc_sigs:
+            continue
+        if direction == SENT or _maybe_reveal_preimage_for_htlc(
+                chan=chan, htlc=htlc, sweep_info_name="", mark_as_public=False)[0]:
+            # We need the htlc_signature of the remote for this HTLC, but we do not have it. E.g. we have force-closed,
+            # and the wallet was then restored from an older copy of the wallet file.
+            # return only our_ctx_to_local, same as for old states
+            return txs
     for (direction, htlc), (ctx_output_idx, htlc_relative_idx) in htlc_to_ctx_output_idx_map.items():
         preimage = None
         if direction == RECEIVED:
@@ -372,6 +383,7 @@ def _maybe_reveal_preimage_for_htlc(
     chan: 'AbstractChannel',
     htlc: 'UpdateAddHtlc',
     sweep_info_name: str,
+    mark_as_public: bool = True,  # set to False to only check, if the preimage will not be revealed yet
 ) -> Tuple[Optional[bytes], Optional[KeepWatchingTXO]]:
     """Given a Remote-added-HTLC, return the preimage if it's okay to reveal it on-chain.
 
@@ -405,7 +417,7 @@ def _maybe_reveal_preimage_for_htlc(
         return None, keep_watching_txo
     # this preimage will be revealed
     assert preimage
-    chan.lnworker.save_preimage(htlc.payment_hash, preimage, mark_as_public=True)
+    chan.lnworker.save_preimage(htlc.payment_hash, preimage, mark_as_public=mark_as_public)
     return preimage, None
 
 
